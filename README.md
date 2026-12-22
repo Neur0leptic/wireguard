@@ -67,3 +67,78 @@ VPN. When systemd-networkd is running, `connect` and `reconnect` therefore
 write `/etc/systemd/networkd.conf.d/wireguard.conf` with
 `ManageForeignRoutingPolicyRules=no` and restart systemd-networkd once to
 apply it. If that fails, they warn and connect anyway.
+
+## Failover check
+
+`wireguard.sh check` tests the tunnel once and repairs it. Run it from cron as
+root every minute; it is quiet while the tunnel works:
+
+```
+* * * * * PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/wireguard.sh check >/dev/null 2>&1
+```
+
+1. It pings 9.9.9.9 and then 1.1.1.1 through the tunnel. One answer ends the
+   check.
+2. With a fallback (below), it then pings the own server's address. Without an
+   answer the home line is down, so nothing changes.
+3. It tries other relays. Each first gets a WireGuard handshake from a separate
+   interface, `wgprobe`, which has no addresses or routes, so no traffic passes
+   through it. A relay that answers is connected and must then carry a ping.
+   The first relay that does stays in use, also after a reboot.
+4. If no relay works, traffic moves to the own server. Two routing rules go in
+   first; then the dead tunnel goes down and DNS falls back to Quad9.
+5. While the own server carries the traffic, every check tries the relays
+   again, starting with the last one. The first that works takes over, and
+   then the fallback rules go. A manual `connect` or `reconnect` also removes
+   them.
+
+`/etc/wireguard/failover` lists the relays to try, one place per line: a
+country code or a country and city code, then how many relays. A line skips the
+places of the lines before it, so the example tries three more Frankfurt
+servers, one in another German city and one in Sofia. Mullvad's own servers
+come before rented ones. Without the file, three others in the same city are
+tried.
+
+```
+de-fra 3
+de 1
+bg-sof 1
+```
+
+`/etc/wireguard/fallback` turns on the fallback. It names the interface to the
+own server, an address that answers through it, a routing table whose default
+route leads into it, and a free rule priority before `rule-priority`. The
+priority and the next one are used:
+
+```
+vps 10.199.0.1 200 31000
+```
+
+Each change of state writes one line to `/var/log/wireguard-check.log`, and
+`/run/wireguard-exit` holds the current state. `wireguard.sh info` shows the
+exit, the check's state, the last handshake, the paid-until date and the age of
+the relay list. Root runs of `check`, `connect`, `disconnect`, `reconnect` and
+`autoconnect` share the lock `/run/wireguard.lock`; a check that finds it taken
+skips its minute.
+
+## Paid-until date
+
+`wireguard.sh account-set` reads the account number from the terminal without
+echo, or from stdin, and keeps it in `/etc/wireguard/account` (mode 0600).
+`wireguard.sh account` signs in the way Mullvad's app does and writes the date
+to `/var/cache/mullvad-expiry`. The number and the sign-in token reach `curl`
+on stdin, never on a command line. A daily cron line keeps the date fresh:
+
+```
+23 5 * * * PATH=/usr/sbin:/usr/bin:/sbin:/bin /usr/local/bin/wireguard.sh account >/dev/null 2>&1
+```
+
+## Remote menu
+
+To steer the tunnel of another machine, such as a home server that is the exit
+for the whole household, write its SSH destination to
+`~/.config/wireguard/remote`, for example `user@192.0.2.1`. The menu then runs
+each action there as `doas /usr/local/bin/wireguard.sh`, which needs a doas
+rule without a password, and lists that machine's locations and relays.
+Disconnect and the LAN switch are not offered: they would cut or change
+everyone's traffic. When seven days or fewer are paid, the prompt says so.
