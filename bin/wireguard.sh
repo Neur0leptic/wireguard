@@ -333,8 +333,9 @@ wg_connect() {
 
 # Locations as "Country - City (relays)", one per line.
 wg_countries() {
+    # Bridges have no WireGuard key, so they cannot be connected.
     $DOAS_CMD jq -r '
-      [.[] | select(.active) |
+      [.[] | select(.active and (.type // "wireguard") == "wireguard") |
         (.country_name // .country_code) + " - " + (.city_name // .city_code)
       ] | group_by(.) | .[] | "\(.[0]) (\(length))"' "$RELAYS_JSON" 2>/dev/null | sort
 }
@@ -342,7 +343,7 @@ wg_countries() {
 # Active relays of one location, given as "Country - City".
 wg_servers() {
     $DOAS_CMD jq -r --arg k "$1" '
-      [.[] | select(.active and
+      [.[] | select(.active and (.type // "wireguard") == "wireguard" and
         ((.country_name // .country_code) + " - " + (.city_name // .city_code)) == $k
       ) | .hostname] | .[]' "$RELAYS_JSON" 2>/dev/null | sort
 }

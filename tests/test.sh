@@ -577,6 +577,13 @@ cat > "$tmp/relays.json" <<'EOF'
 ]
 EOF
 
+# The menus offer only WireGuard relays: no bridge, no inactive server.
+run_wireguard countries > "$tmp/countries.got"
+grep -Fxq 'Germany - Frankfurt (5)' "$tmp/countries.got"
+run_wireguard servers 'Germany - Frankfurt' > "$tmp/servers.got"
+printf '%s\n' de-fra-wg-001 de-fra-wg-002 de-fra-wg-003 de-fra-wg-004 de-fra-wg-101 > "$tmp/servers.want"
+cmp -s "$tmp/servers.want" "$tmp/servers.got"
+
 world="$tmp/world"
 mkdir -p "$world"
 printf 'de-fra 3\nde\t1  # another German city\nbg-sof 1\n' > "$tmp/config/failover"
