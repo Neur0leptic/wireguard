@@ -11,9 +11,12 @@ depend() {
 
 start() {
     ebegin "Starting WireGuard"
-    "$wireguard_command" update || ewarn "Relay update failed; using cached relays"
     "$wireguard_command" autoconnect
-    eend $?
+    connect_status=$?
+    # After connecting, so the download also works where a kill switch lets only tunnel
+    # traffic out. The connection itself uses the cached relays.
+    "$wireguard_command" update || ewarn "Relay update failed; using cached relays"
+    eend $connect_status
 }
 
 stop() {

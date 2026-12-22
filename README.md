@@ -54,6 +54,9 @@ The systemd service refreshes the relay list before each start. The update uses
 one API request without retries or extra waits. If downloading, validating or
 saving the list fails, it logs a warning and connects using the existing cache.
 Inspect service output with `journalctl -u wireguard-autoconnect.service`.
+The OpenRC service connects first with the cached list and refreshes it
+afterwards through the tunnel, so the refresh also works behind a kill switch
+that lets only tunnel traffic out.
 
 ## systemd-networkd
 
