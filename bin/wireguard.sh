@@ -20,6 +20,8 @@ PHYS_IFACE="$(get_default_iface)"
 LAST_FILE="${WIREGUARD_LAST_FILE:-/var/cache/wireguard-last.conf}"
 RELAYS_JSON="${WIREGUARD_RELAYS_JSON:-/var/cache/mullvad-relays.json}"
 LAN_FILE="${WIREGUARD_LAN_FILE:-/var/cache/wireguard-lan}"
+IPV6_ALLOWED_FILE="${WIREGUARD_IPV6_ALLOWED_FILE:-${CONFIG_DIR}/ipv6-allowed-ifaces}"
+RULE_PRIORITY_FILE="${WIREGUARD_RULE_PRIORITY_FILE:-${CONFIG_DIR}/rule-priority}"
 DNS_HELPER="${WIREGUARD_DNS_HELPER:-/usr/local/bin/wireguard-dns.sh}"
 NETWORK_TIMEOUT="${WIREGUARD_NETWORK_TIMEOUT:-30}"
 NETWORKD_DROPIN="${WIREGUARD_NETWORKD_DROPIN:-/etc/systemd/networkd.conf.d/wireguard.conf}"
@@ -76,8 +78,28 @@ menu() {
     rm -f "$tmp"
 }
 
+# The Mullvad tunnel. Other WireGuard interfaces, such as a pipe to an own server, are left
+# alone; wg prints all interface names on one line.
 active_iface() {
-    $DOAS_CMD wg show interfaces 2>/dev/null | head -n 1 || echo ""
+    for wg_iface in $($DOAS_CMD wg show interfaces 2>/dev/null); do
+        case "$wg_iface" in
+            *-wg-*) echo "$wg_iface"; return 0 ;;
+        esac
+    done
+    echo ""
+}
+
+# Interfaces that keep IPv6 next to the tunnel, such as tailscale0 or a pipe to an own
+# server, listed in IPV6_ALLOWED_FILE; the IPv6 kill rule drops every other interface.
+wg_ipv6_allow_extra() {
+    [ -r "$IPV6_ALLOWED_FILE" ] || return 0
+    # Not "iface": callers such as wg_nft_up keep their interface in that variable.
+    for allowed_iface in $(cat "$IPV6_ALLOWED_FILE"); do
+        case "$allowed_iface" in
+            *[!A-Za-z0-9_.-]*) echo "Skipping invalid interface name in $IPV6_ALLOWED_FILE: $allowed_iface" >&2; continue ;;
+        esac
+        $DOAS_CMD nft "add element ip6 ipv6-kill allowed_ifaces { \"$allowed_iface\" }" 2>/dev/null || true
+    done
 }
 
 save_last() {
@@ -130,6 +152,42 @@ INNER_EOF
     $DOAS_CMD chmod 600 "$path" || return 1
 }
 
+# wg-quick adds its two routing rules without a priority, so the kernel puts them above all
+# other rules, also above Tailscale's (5210-5270) and above a pipe's own source rule. With a
+# number in rule-priority they move to that priority and the next. The new rules are added
+# before the old ones are deleted, so traffic never leaves outside the tunnel.
+wg_rules_place() {
+    [ -r "$RULE_PRIORITY_FILE" ] || return 0
+    rule_pref=$(cat "$RULE_PRIORITY_FILE")
+    case "$rule_pref" in
+        ''|*[!0-9]*) echo "Invalid priority in $RULE_PRIORITY_FILE: $rule_pref" >&2; return 1 ;;
+    esac
+    rule_fwmark=$($DOAS_CMD wg show "$1" fwmark 2>/dev/null)
+    case "$rule_fwmark" in
+        ''|off) echo "$1 has no fwmark, so wg-quick added no rules to move" >&2; return 1 ;;
+    esac
+    rule_table=$((rule_fwmark))
+    for rule_proto in -4 -6; do
+        rule_list=$(ip $rule_proto rule show 2>/dev/null)
+        rule_main_old=$(printf '%s\n' "$rule_list" | awk '$2 == "from" && $3 == "all" && $4 == "lookup" &&
+            $5 == "main" && $6 == "suppress_prefixlength" && $7 == "0" { sub(":", "", $1); print $1 }')
+        rule_tunnel_old=$(printf '%s\n' "$rule_list" | awk -v t="$rule_table" '$2 == "not" && $3 == "from" &&
+            $4 == "all" && $5 == "fwmark" && $7 == "lookup" && $8 == t { sub(":", "", $1); print $1 }')
+        # A profile without addresses of this family has no rules for it.
+        [ -n "$rule_tunnel_old" ] || continue
+        $DOAS_CMD ip $rule_proto rule add pref "$rule_pref" table main suppress_prefixlength 0 || return 1
+        $DOAS_CMD ip $rule_proto rule add pref $((rule_pref + 1)) not fwmark "$rule_table" table "$rule_table" || return 1
+        for rule_old in $rule_main_old; do
+            [ "$rule_old" = "$rule_pref" ] ||
+                $DOAS_CMD ip $rule_proto rule del pref "$rule_old" table main suppress_prefixlength 0 || return 1
+        done
+        for rule_old in $rule_tunnel_old; do
+            [ "$rule_old" = $((rule_pref + 1)) ] ||
+                $DOAS_CMD ip $rule_proto rule del pref "$rule_old" not fwmark "$rule_table" table "$rule_table" || return 1
+        done
+    done
+}
+
 wg_nft_up() {
     iface="$1"
     fwmark=$($DOAS_CMD wg show "$iface" fwmark 2>/dev/null)
@@ -157,6 +215,7 @@ INNER_EOF
 wg_nft_down() {
     wg_dns_firewall_down
     $DOAS_CMD nft flush set ip6 ipv6-kill allowed_ifaces 2>/dev/null || true
+    wg_ipv6_allow_extra
     $DOAS_CMD nft delete table inet $NFT_TABLE 2>/dev/null || true
 }
 
@@ -241,6 +300,11 @@ wg_connect() {
     fi
     cat "$tmp"
     rm -f "$tmp"
+    if ! wg_rules_place "$profile"; then
+        wg_quick_down "$profile" >/dev/null 2>&1 || true
+        ns "Connect failed: routing rules"
+        return 1
+    fi
     if ! wg_nft_up "$profile"; then
         wg_quick_down "$profile" >/dev/null 2>&1 || true
         ns "Connect failed: nft setup"
@@ -328,6 +392,11 @@ wg_reconnect() {
     fi
     cat "$tmp"
     rm -f "$tmp"
+    if ! wg_rules_place "$target"; then
+        wg_quick_down "$target" >/dev/null 2>&1 || true
+        ns "Reconnect failed: routing rules"
+        return 1
+    fi
     if ! wg_nft_up "$target"; then
         wg_quick_down "$target" >/dev/null 2>&1 || true
         ns "Reconnect failed: nft setup"
@@ -532,11 +601,12 @@ wg_ipv6_kill_setup() {
     $DOAS_CMD nft list chain ip6 ipv6-kill output >/dev/null 2>&1 || \
         $DOAS_CMD nft add chain ip6 ipv6-kill output '{ type filter hook output priority filter; policy drop; }' || return 1
 
-    $DOAS_CMD nft -f - << "INNER_EOF"
+    $DOAS_CMD nft -f - << "INNER_EOF" || return 1
 flush chain ip6 ipv6-kill output
 add rule ip6 ipv6-kill output oifname @allowed_ifaces accept
 add rule ip6 ipv6-kill output oifname "lo" accept
 INNER_EOF
+    wg_ipv6_allow_extra
 }
 
 wg_cgroup_setup() {

@@ -26,6 +26,17 @@ Set a boot relay in `~/.config/wireguard/default-relay` or
 `/etc/wireguard/default-relay`. Runtime files stay under `/var/cache` and
 generated profiles under `/etc/wireguard`.
 
+Only interfaces named like Mullvad relays (`se-got-wg-001`) count as the
+tunnel; other WireGuard interfaces, such as a pipe to an own server, are left
+alone. The IPv6 kill rule drops IPv6 on every interface but the tunnel; list
+interfaces that keep IPv6, such as `tailscale0` or that pipe, in
+`/etc/wireguard/ipv6-allowed-ifaces`, separated by spaces or lines.
+
+wg-quick adds its routing rules without a priority, so the kernel places them
+above all other rules, also above Tailscale's (5210–5270). To keep such rules
+first, write a priority such as `32000` to `/etc/wireguard/rule-priority`: after
+each connect the tunnel's rules move to that priority and the next one.
+
 ## Usage
 
 ```sh
