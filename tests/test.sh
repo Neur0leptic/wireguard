@@ -32,6 +32,14 @@ if [ -n "${MOCK_WORLD:-}" ]; then
             mv "$rules.new" "$rules"
             exit 0 ;;
         "link "*) printf 'ip %s\n' "$*" >> "$MOCK_LOG"; exit 0 ;;
+        # Tailscale's table carries internet traffic only while an exit node is selected.
+        "-4 route get 9.9.9.9")
+            if [ -s "$MOCK_WORLD/exit" ]; then
+                echo "9.9.9.9 dev tailscale0 table 52 src 100.80.0.1 uid 0"
+            else
+                echo "9.9.9.9 dev vps table 200 src 10.199.0.3 uid 0"
+            fi
+            exit 0 ;;
     esac
 fi
 case "$*" in
@@ -113,8 +121,8 @@ if [ -n "${MOCK_WORLD:-}" ]; then
 fi
 EOF
 
-# Through the own server (vps) answers while MOCK_WORLD/line exists; through the tunnel, when
-# the tunnel's relay is listed in MOCK_WORLD/data.
+# Through the own server (vps) answers while MOCK_WORLD/line exists; through tailscale0 while
+# MOCK_WORLD/gateway exists; through the tunnel, when its relay is listed in MOCK_WORLD/data.
 cat > "$tmp/bin/ping" <<'EOF'
 #!/bin/sh
 iface=""
@@ -125,6 +133,8 @@ done
 printf '%s %s\n' "$iface" "$1" >> "$MOCK_WORLD/pings"
 if [ "$iface" = "vps" ]; then
     [ -e "$MOCK_WORLD/line" ]
+elif [ "$iface" = "tailscale0" ]; then
+    [ "$1" = "100.80.0.2" ] && [ -e "$MOCK_WORLD/gateway" ]
 else
     [ "$iface" = "$(cat "$MOCK_WORLD/up" 2>/dev/null)" ] && grep -Fxq "$iface" "$MOCK_WORLD/data" 2>/dev/null
 fi
@@ -170,7 +180,37 @@ EOF
 cat > "$tmp/bin/nft" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$MOCK_NFT_LOG"
+[ "$*" = "-f -" ] && cat >> "$MOCK_NFT_LOG"
+[ "$*" = "list table inet wg-mullvad-only" ] && [ -n "${MOCK_NFT_MISSING:-}" ] && exit 1
 exit 0
+EOF
+
+# tailscale set --exit-node=ADDRESS selects the exit node, an empty address none.
+cat > "$tmp/bin/tailscale" <<'EOF'
+#!/bin/sh
+printf 'tailscale %s\n' "$*" >> "$MOCK_LOG"
+[ -e "$MOCK_WORLD/tailscaled-down" ] && exit 1
+case "$2" in
+    --exit-node=*) printf '%s' "${2#--exit-node=}" > "$MOCK_WORLD/exit" ;;
+    *) exit 1 ;;
+esac
+EOF
+
+# The only kernel setting that is read and set: the reverse path filter looks at the mark.
+cat > "$tmp/bin/sysctl" <<'EOF'
+#!/bin/sh
+case "$*" in
+    "-n net.ipv4.conf.all.src_valid_mark") cat "$MOCK_WORLD/valid_mark" 2>/dev/null || echo 0 ;;
+    "-q -w net.ipv4.conf.all.src_valid_mark=1")
+        printf 'sysctl %s\n' "$*" >> "$MOCK_LOG"
+        echo 1 > "$MOCK_WORLD/valid_mark" ;;
+    *) echo "unexpected sysctl call: $*" >&2; exit 1 ;;
+esac
+EOF
+
+cat > "$tmp/bin/dns-helper" <<'EOF'
+#!/bin/sh
+printf 'dns %s\n' "$*" >> "$MOCK_LOG"
 EOF
 
 cat > "$tmp/bin/notify-send" <<'EOF'
@@ -242,6 +282,7 @@ cat > "$tmp/bin/systemctl" <<'EOF'
 #!/bin/sh
 case "$*" in
     "is-active --quiet systemd-networkd") [ "${MOCK_NETWORKD:-inactive}" = "active" ] ;;
+    "is-active --quiet "*) [ "${3}" = "${MOCK_ACTIVE_UNITS:-}" ] ;;
     *) printf 'systemctl %s\n' "$*" >> "$MOCK_LOG"
         [ "${MOCK_SYSTEMCTL_FAIL:-0}" = "0" ] ;;
 esac
@@ -250,7 +291,8 @@ EOF
 chmod +x "$tmp/bin/ip" "$tmp/bin/wg" "$tmp/bin/wg-quick" \
     "$tmp/bin/nft" "$tmp/bin/notify-send" "$tmp/bin/curl" \
     "$tmp/bin/mktemp" "$tmp/bin/cp" "$tmp/bin/mv" "$tmp/bin/systemctl" \
-    "$tmp/bin/ping" "$tmp/bin/ssh" "$tmp/bin/remote-wg" "$tmp/bin/rofi" "$tmp/bin/jq"
+    "$tmp/bin/ping" "$tmp/bin/ssh" "$tmp/bin/remote-wg" "$tmp/bin/rofi" "$tmp/bin/jq" \
+    "$tmp/bin/tailscale" "$tmp/bin/sysctl" "$tmp/bin/dns-helper"
 
 cat > "$tmp/device.json" <<'EOF'
 {
@@ -346,12 +388,15 @@ run_wireguard() {
         WIREGUARD_REMOTE_COMMAND="$tmp/bin/remote-wg" \
         WIREGUARD_CONFIG_DIR="$tmp/config" \
         WIREGUARD_CGROUP_PATH="$tmp/cgroup" \
+        WIREGUARD_ONLY_CGROUP_PATH="$tmp/cgroup-only" \
+        WIREGUARD_DIRECT_CGROUP_PATH="$tmp/cgroup-direct" \
+        MOCK_NFT_MISSING="${MOCK_NFT_MISSING:-}" \
         WIREGUARD_DEVICE_JSON="$tmp/device.json" \
         WIREGUARD_RELAYS_JSON="$tmp/relays.json" \
         WIREGUARD_LAST_FILE="$tmp/last" \
         WIREGUARD_LAN_FILE="$tmp/lan" \
         WIREGUARD_DEFAULT_RELAY_FILE="$tmp/default-relay" \
-        WIREGUARD_DNS_HELPER="/usr/local/bin/wireguard-dns.sh" \
+        WIREGUARD_DNS_HELPER="${MOCK_DNS_HELPER:-/usr/local/bin/wireguard-dns.sh}" \
         WIREGUARD_NETWORK_TIMEOUT="${WIREGUARD_NETWORK_TIMEOUT:-30}" \
         WIREGUARD_NETWORKD_DROPIN="$tmp/networkd.conf.d/wireguard.conf" \
         "$script" "$@"
@@ -815,7 +860,7 @@ cmp "$tmp/items.expected" "$tmp/items.got"
 grep -Fxq "call [servers] [O'Land - Quote City]" "$tmp/remote.log"
 grep -Fxq "call [connect] [ol-quo-wg-001]" "$tmp/remote.log"
 grep -Fxq "WireGuard nas: connected to ol-quo-wg-001" "$tmp/notify.log"
-grep -q -- '^-o BatchMode=yes neuroleptic@100.80.0.2 ' "$tmp/ssh.log"
+grep -q -- '^-o BatchMode=yes -o ConnectTimeout=5 neuroleptic@100.80.0.2 ' "$tmp/ssh.log"
 
 # The connected server is marked, and no warning shows with three weeks left.
 printf '%s\n' "Connect" "Germany - Frankfurt (2)" "" > "$tmp/rofi.answers"
@@ -825,5 +870,222 @@ run_wireguard menu
 test "$(sed -n 1p "$tmp/rofi.prompts")" = "VPN nas: Mullvad de-fra-wg-001"
 grep -Fxq "de-fra-wg-001  (connected)" "$tmp/rofi.items"
 rm "$tmp/home/.config/wireguard/remote"
+
+# A gateway on another machine: no Mullvad tunnel here, Tailscale leads to the gateway and the
+# own server takes over while the gateway does not answer.
+rm -rf "$world" "$tmp/state" "$tmp/check.log"
+mkdir -p "$world"
+touch "$world/line" "$world/gateway"
+echo '# the home server
+tailscale0 100.80.0.2' > "$tmp/config/gateway"
+
+gateway() {
+    : > "$tmp/mock.log"
+    : > "$tmp/nft.log"
+    : > "$tmp/notify.log"
+    MOCK_WORLD="$world" MOCK_DNS_HELPER="$tmp/bin/dns-helper" run_wireguard "$@"
+}
+
+cat > "$tmp/rules.gateway" <<'EXPECTED'
+31000:	table main suppress_prefixlength 1
+31001:	not fwmark 51820 table 200
+31002:	not fwmark 51820 unreachable
+EXPECTED
+
+# Before the network starts: the three routing rules, with a kernel setting they need.
+gateway gateway-rules
+grep -Fxq 'sysctl -q -w net.ipv4.conf.all.src_valid_mark=1' "$tmp/mock.log"
+cmp "$tmp/rules.gateway" "$world/rules4"
+cmp "$tmp/rules.gateway" "$world/rules6"
+test "$(grep -c '^ip -[46] rule add ' "$tmp/mock.log")" -eq 6
+test "$(grep -c . "$tmp/mock.log")" -eq 7
+test ! -s "$tmp/nft.log"
+
+# At boot: the rules stay single, the gateway becomes the way out and answers DNS.
+gateway autoconnect
+cmp "$tmp/rules.gateway" "$world/rules4"
+test "$(cat "$world/exit")" = "100.80.0.2"
+cat > "$tmp/gateway.expected" <<'EXPECTED'
+tailscale set --exit-node=100.80.0.2 --exit-node-allow-lan-access=true
+dns global 100.80.0.2
+EXPECTED
+cmp "$tmp/gateway.expected" "$tmp/mock.log"
+grep -Fq 'udp dport 53 ip daddr { 100.80.0.2 } accept' "$tmp/nft.log"
+grep -Fq 'oifname "lo" accept' "$tmp/nft.log"
+grep -Fxq 'add element ip6 ipv6-kill allowed_ifaces { "tailscale0", "vps" }' "$tmp/nft.log"
+grep -q '^gateway 100.80.0.2 ' "$tmp/state"
+grep -Fxq 'WireGuard Way out: gateway 100.80.0.2' "$tmp/notify.log"
+gateway info | grep -Fxq 'Exit: gateway 100.80.0.2'
+
+# While the gateway answers, a check changes and logs nothing.
+lines=$(wc -l < "$tmp/check.log")
+gateway check
+test ! -s "$tmp/mock.log"
+test "$(wc -l < "$tmp/check.log")" -eq "$lines"
+
+# The gateway stops answering: without an exit node the rules lead to the own server.
+rm "$world/gateway"
+gateway check
+cat > "$tmp/gateway.expected" <<'EXPECTED'
+tailscale set --exit-node=
+dns global 9.9.9.9 149.112.112.112
+EXPECTED
+cmp "$tmp/gateway.expected" "$tmp/mock.log"
+grep -Fq 'udp dport 53 ip daddr { 9.9.9.9, 149.112.112.112 } accept' "$tmp/nft.log"
+cmp "$tmp/rules.gateway" "$world/rules4"
+grep -q '^vps - ' "$tmp/state"
+gateway info | grep -Fxq 'Exit: vps (gateway down)'
+gateway check
+test ! -s "$tmp/mock.log"
+
+# Neither answers: the line is down and nothing changes. The gateway comes back afterwards.
+rm "$world/line"
+gateway check
+test ! -s "$tmp/mock.log"
+grep -q '^line - ' "$tmp/state"
+touch "$world/line" "$world/gateway"
+gateway check
+test "$(cat "$world/exit")" = "100.80.0.2"
+grep -Fxq 'dns global 100.80.0.2' "$tmp/mock.log"
+grep -q '^gateway ' "$tmp/state"
+
+# tailscaled has died: its routes are gone with it, so the own server carries the traffic already.
+rm "$world/gateway" "$world/exit"
+touch "$world/tailscaled-down"
+gateway check
+test "$(cat "$tmp/mock.log")" = "dns global 9.9.9.9 149.112.112.112"
+grep -q '^vps - ' "$tmp/state"
+
+# tailscaled hangs with its route in place: that is an error, not a silent "vps".
+echo 100.80.0.2 > "$world/exit"
+if gateway check; then
+    echo "the check succeeded although the dead gateway's route stayed" >&2
+    exit 1
+fi
+grep -q '^error - ' "$tmp/state"
+rm "$world/tailscaled-down"
+touch "$world/gateway"
+gateway check
+grep -q '^gateway ' "$tmp/state"
+
+# Routing rules that something else removed come back within a minute.
+grep -v '^31002:' "$world/rules6" > "$world/rules6.new"
+mv "$world/rules6.new" "$world/rules6"
+gateway check
+test "$(cat "$tmp/mock.log")" = "ip -6 rule add pref 31002 not fwmark 51820 unreachable"
+
+# Disconnected by hand: the bare line, until the next connect; the check leaves it alone.
+gateway disconnect
+test ! -s "$world/exit"
+test ! -s "$world/rules4"
+test ! -s "$world/rules6"
+grep -Fxq 'dns global 9.9.9.9 149.112.112.112' "$tmp/mock.log"
+grep -Fq 'delete table inet wg-dns' "$tmp/nft.log"
+grep -Fxq 'WireGuard Way out: bare line (disconnected)' "$tmp/notify.log"
+gateway check
+test ! -s "$tmp/mock.log"
+grep -q '^off - ' "$tmp/state"
+gateway reconnect
+cmp "$tmp/rules.gateway" "$world/rules4"
+grep -q '^gateway ' "$tmp/state"
+# The rules come before the traffic moves.
+test "$(line_of 'rule add pref 31002')" -lt "$(line_of 'tailscale set')"
+
+# Relays are chosen on the gateway, so a relay name is refused here.
+if gateway connect de-fra-wg-001 2>/dev/null; then
+    echo "connect took a relay on a machine with a gateway" >&2
+    exit 1
+fi
+test ! -s "$tmp/mock.log"
+
+# Programs join their cgroup before they start, and never without the rules that belong to it.
+MOCK_NFT_MISSING=1 gateway mullvad-only sh -c 'echo "$$" > "$1"' sh "$tmp/pid"
+test "$(cat "$tmp/cgroup-only/cgroup.procs")" = "$(cat "$tmp/pid")"
+grep -Fq 'socket cgroupv2 level 1 "mullvad-only" ct mark set 0x00000f42' "$tmp/nft.log"
+grep -Fq 'oifname "tailscale0" ip dscp set 3 accept' "$tmp/nft.log"
+gateway exclude sh -c 'echo "$$" > "$1"' sh "$tmp/pid"
+test "$(cat "$tmp/cgroup/cgroup.procs")" = "$(cat "$tmp/pid")"
+if grep -Fxq -- '-f -' "$tmp/nft.log"; then
+    echo "exclude loaded rules that were there already" >&2
+    exit 1
+fi
+MOCK_NFT_MISSING=1 gateway direct sh -c 'echo "$$" > "$1"' sh "$tmp/pid"
+test "$(cat "$tmp/cgroup-direct/cgroup.procs")" = "$(cat "$tmp/pid")"
+grep -Fq 'socket cgroupv2 level 1 "wireguard-direct" ct mark set 0x00000f43 meta mark set 51820' "$tmp/nft.log"
+
+# The menu: the gateway's entries first, then this machine's; without the gateway only its own.
+echo 'neuroleptic@100.80.0.2' > "$tmp/home/.config/wireguard/remote"
+gateway_menu() {
+    printf '%s\n' "$1" > "$tmp/rofi.answers"
+    : > "$tmp/rofi.prompts"
+    : > "$tmp/rofi.items"
+    : > "$tmp/ssh.log"
+    gateway menu
+}
+gateway_menu ""
+test "$(cat "$tmp/rofi.prompts")" = "VPN nas: Mullvad de-fra-wg-001"
+printf '%s\n' "== VPN nas: Mullvad de-fra-wg-001" "Connect" "Reconnect" "Update Relays" "Status" \
+    "This machine: Disconnect" "LAN: Block" > "$tmp/items.expected"
+cmp "$tmp/items.expected" "$tmp/rofi.items"
+gateway_menu "This machine: Disconnect"
+grep -q '^off - ' "$tmp/state"
+gateway_menu "This machine: Connect"
+printf '%s\n' "== VPN: bare line (disconnected)" "This machine: Connect" "LAN: Block" > "$tmp/items.expected"
+cmp "$tmp/items.expected" "$tmp/rofi.items"
+test ! -s "$tmp/ssh.log"
+grep -q '^gateway ' "$tmp/state"
+rm "$tmp/home/.config/wireguard/remote"
+
+# An invalid file, or no own server beside it, stops the command and starts no Mullvad tunnel.
+for line in 'tailscale0' 'tailscale0 100.80.0.2 9.9.9.9' 'tail"scale0 100.80.0.2' 'tailscale0 nas'; do
+    echo "$line" > "$tmp/config/gateway"
+    if gateway autoconnect 2>/dev/null; then
+        echo "an invalid gateway file was accepted: $line" >&2
+        exit 1
+    fi
+    test ! -s "$tmp/mock.log"
+done
+echo 'tailscale0 100.80.0.2' > "$tmp/config/gateway"
+mv "$tmp/config/fallback" "$tmp/fallback.off"
+if gateway autoconnect 2>/dev/null; then
+    echo "a gateway was accepted without the own server" >&2
+    exit 1
+fi
+test ! -s "$tmp/mock.log"
+mv "$tmp/fallback.off" "$tmp/config/fallback"
+rm "$tmp/config/gateway"
+
+# Without a gateway everything leaves through the tunnel, so the program just starts, and a direct
+# program is an excluded one.
+rm -rf "$tmp/cgroup-only" "$tmp/cgroup-direct"
+test "$(gateway mullvad-only echo started)" = "started"
+gateway direct sh -c 'echo "$$" > "$1"' sh "$tmp/pid"
+test "$(cat "$tmp/cgroup/cgroup.procs")" = "$(cat "$tmp/pid")"
+test ! -e "$tmp/cgroup-only"
+test ! -e "$tmp/cgroup-direct"
+
+# DNS for the whole system: systemd-resolved gets the servers with the domain "~.", so it asks no
+# server that a network announces; a tunnel's own DNS ends that.
+dns() {
+    : > "$tmp/mock.log"
+    env PATH="$tmp/bin:/usr/bin:/bin" MOCK_LOG="$tmp/mock.log" MOCK_ACTIVE_UNITS="${MOCK_ACTIVE_UNITS:-}" \
+        WIREGUARD_RESOLV_CONF="$tmp/resolv.conf" WIREGUARD_RESOLVED_DROPIN="$tmp/resolved/wireguard.conf" \
+        "$dns_helper" "$@" >/dev/null
+}
+MOCK_ACTIVE_UNITS=systemd-resolved dns global 100.80.0.2
+printf '%s\n' '[Resolve]' 'DNS=100.80.0.2' 'Domains=~.' > "$tmp/resolved.expected"
+cmp "$tmp/resolved.expected" "$tmp/resolved/wireguard.conf"
+grep -Fxq 'systemctl reload systemd-resolved' "$tmp/mock.log"
+printf '%s\n' 'nameserver 100.80.0.2' 'options edns0 trust-ad' > "$tmp/resolv.expected"
+cmp "$tmp/resolv.expected" "$tmp/resolv.conf"
+rm -r "$tmp/resolved"
+dns global 9.9.9.9 149.112.112.112
+printf '%s\n' 'nameserver 9.9.9.9' 'nameserver 149.112.112.112' 'options edns0 trust-ad' > "$tmp/resolv.expected"
+cmp "$tmp/resolv.expected" "$tmp/resolv.conf"
+test ! -e "$tmp/resolved"
+if dns global 2>/dev/null; then
+    echo "the DNS helper accepted an empty server list" >&2
+    exit 1
+fi
 
 echo "All tests passed"

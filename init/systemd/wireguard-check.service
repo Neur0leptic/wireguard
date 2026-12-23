@@ -1,0 +1,8 @@
+[Unit]
+Description=Check the way out
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wireguard.sh check
+# The check writes its own log when something changes.
+LogLevelMax=notice

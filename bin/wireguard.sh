@@ -24,6 +24,7 @@ IPV6_ALLOWED_FILE="${WIREGUARD_IPV6_ALLOWED_FILE:-${CONFIG_DIR}/ipv6-allowed-ifa
 RULE_PRIORITY_FILE="${WIREGUARD_RULE_PRIORITY_FILE:-${CONFIG_DIR}/rule-priority}"
 FAILOVER_FILE="${WIREGUARD_FAILOVER_FILE:-${CONFIG_DIR}/failover}"
 FALLBACK_FILE="${WIREGUARD_FALLBACK_FILE:-${CONFIG_DIR}/fallback}"
+GATEWAY_FILE="${WIREGUARD_GATEWAY_FILE:-${CONFIG_DIR}/gateway}"
 ACCOUNT_FILE="${WIREGUARD_ACCOUNT_FILE:-${CONFIG_DIR}/account}"
 EXPIRY_FILE="${WIREGUARD_EXPIRY_FILE:-/var/cache/mullvad-expiry}"
 STATE_FILE="${WIREGUARD_STATE_FILE:-/run/wireguard-exit}"
@@ -32,11 +33,22 @@ LOCK_FILE="${WIREGUARD_LOCK_FILE:-/run/wireguard.lock}"
 PROBE_IFACE="wgprobe"
 PROBE_WAIT="${WIREGUARD_PROBE_WAIT:-2}"
 CHECK_TARGETS="9.9.9.9 1.1.1.1"
+PING_WAIT=3
+GATEWAY_WAIT="${WIREGUARD_GATEWAY_WAIT:-10}"
 # The mark and table wg-quick gives the tunnel; the tunnel's own packets carry the mark.
 WG_FWMARK=51820
 API_URL="${WIREGUARD_API_URL:-https://api.mullvad.net}"
 SSH_COMMAND="${WIREGUARD_SSH:-ssh}"
 DNS_HELPER="${WIREGUARD_DNS_HELPER:-/usr/local/bin/wireguard-dns.sh}"
+FALLBACK_DNS="${WIREGUARD_FALLBACK_DNS:-9.9.9.9 149.112.112.112}"
+# With a gateway: the mark of excluded programs, which the own server's tunnel has a routing rule
+# for, and the cgroups of programs that may leave only through Mullvad or use the bare line.
+EXCLUDE_FWMARK=51821
+ONLY_CGROUP_NAME="mullvad-only"
+ONLY_CGROUP_PATH="${WIREGUARD_ONLY_CGROUP_PATH:-/sys/fs/cgroup/${ONLY_CGROUP_NAME}}"
+ONLY_NFT_TABLE="wg-mullvad-only"
+DIRECT_CGROUP_NAME="wireguard-direct"
+DIRECT_CGROUP_PATH="${WIREGUARD_DIRECT_CGROUP_PATH:-/sys/fs/cgroup/${DIRECT_CGROUP_NAME}}"
 NETWORK_TIMEOUT="${WIREGUARD_NETWORK_TIMEOUT:-30}"
 NETWORKD_DROPIN="${WIREGUARD_NETWORKD_DROPIN:-/etc/systemd/networkd.conf.d/wireguard.conf}"
 NETWORKD_DROPIN_TEXT="[Network]
@@ -235,15 +247,19 @@ wg_nft_down() {
     $DOAS_CMD nft delete table inet $NFT_TABLE 2>/dev/null || true
 }
 
+# Lets DNS out only to the given servers, by default Mullvad's.
 wg_dns_firewall_up() {
+    dns_allowed=$(printf '%s, ' "${@:-$MULLVAD_DNS}")
+    dns_allowed="{ ${dns_allowed%, } }"
     $DOAS_CMD nft -f - << INNER_EOF
 table inet $DNS_NFT_TABLE
 flush table inet $DNS_NFT_TABLE
 table inet $DNS_NFT_TABLE {
     chain output {
         type filter hook output priority filter; policy accept;
-        udp dport 53 ip daddr $MULLVAD_DNS accept
-        tcp dport 53 ip daddr $MULLVAD_DNS accept
+        oifname "lo" accept comment "A DNS server on this machine; what it asks others passes the rules below"
+        udp dport 53 ip daddr $dns_allowed accept
+        tcp dport 53 ip daddr $dns_allowed accept
         udp dport 53 drop
         tcp dport 53 drop
         udp dport 853 drop
@@ -602,12 +618,12 @@ wg_state_change() {
     wg_log "$3"
 }
 
-# Up when any target answers through the interface within three seconds.
+# Up when any target answers through the interface within PING_WAIT seconds.
 wg_ping() {
     ping_iface="$1"
     shift
     for ping_target in "$@"; do
-        ping -n -q -c 1 -w 3 -I "$ping_iface" "$ping_target" >/dev/null 2>&1 && return 0
+        ping -n -q -c 1 -w "$PING_WAIT" -I "$ping_iface" "$ping_target" >/dev/null 2>&1 && return 0
     done
     return 1
 }
@@ -670,14 +686,19 @@ wg_try() {
     wg_ping "$1" $CHECK_TARGETS
 }
 
+# The first line with content of a file in CONFIG_DIR, which only root can read.
+wg_config_line() {
+    $DOAS_CMD cat "$1" 2>/dev/null | sed 's/#.*//' | awk 'NF { print; exit }'
+}
+
 # The own server that carries traffic while Mullvad is down, from FALLBACK_FILE: its interface,
 # an address that answers through it, the routing table that leads into it and a free rule
 # priority before rule-priority; the next priority is used too. Returns 1 without the file and
 # 2 when it is invalid.
 wg_fallback_read() {
     fb_iface="" fb_addr="" fb_table="" fb_pref=""
-    [ -r "$FALLBACK_FILE" ] || return 1
-    fb_line=$(sed 's/#.*//' "$FALLBACK_FILE" | awk 'NF { print; exit }')
+    fb_line=$(wg_config_line "$FALLBACK_FILE")
+    [ -n "$fb_line" ] || return 1
     read -r fb_iface fb_addr fb_table fb_pref fb_extra <<INNER_EOF
 $fb_line
 INNER_EOF
@@ -804,6 +825,216 @@ wg_check() {
     wg_state_change vps - "No Mullvad relay answers; traffic leaves through $fb_iface"
 }
 
+# The machine that is this one's way out, such as a home server in a Tailscale network, from
+# GATEWAY_FILE: the interface that leads to it and its address there. It answers DNS as well.
+# With this file no Mullvad tunnel runs here, and the own server from FALLBACK_FILE carries the
+# traffic while the gateway does not answer. Returns 1 without the file.
+wg_gateway_mode() {
+    gw_iface="" gw_addr=""
+    gw_line=$(wg_config_line "$GATEWAY_FILE")
+    [ -n "$gw_line" ] || return 1
+    read -r gw_iface gw_addr gw_extra <<INNER_EOF
+$gw_line
+INNER_EOF
+    case "$gw_iface" in
+        *[!A-Za-z0-9_.-]*) gw_addr="" ;;
+    esac
+    case "$gw_addr" in
+        *[!0-9.]*) gw_addr="" ;;
+    esac
+    if [ -z "$gw_addr" ] || [ -n "$gw_extra" ]; then
+        echo "Expected 'interface address' in $GATEWAY_FILE" >&2
+        exit 1
+    fi
+    if ! wg_fallback_read; then
+        echo "A gateway needs the own server in $FALLBACK_FILE too" >&2
+        exit 1
+    fi
+}
+
+# Adds a routing rule of the family gw_proto unless its priority is taken.
+wg_gateway_rule() {
+    printf '%s\n' "$gw_rules" | grep -q "^$1:" && return 0
+    $DOAS_CMD ip $gw_proto rule add pref "$@"
+}
+
+# The kill switch: three routing rules after Tailscale's (5210-5270), so they also hold while
+# tailscaled is not running. First the main table's own routes, such as the LAN, but not its
+# default route; then the own server's table; then "unreachable". Only packets with the tunnels'
+# mark, which are encrypted already, get as far as the bare line.
+wg_gateway_rules_up() {
+    # Replies to tailscaled carry its mark again. The reverse path filter must look at the mark,
+    # or it drops them while no tunnel is up yet, as wg-quick does for its own.
+    [ "$(sysctl -n net.ipv4.conf.all.src_valid_mark 2>/dev/null)" = 1 ] ||
+        $DOAS_CMD sysctl -q -w net.ipv4.conf.all.src_valid_mark=1
+    for gw_proto in -4 -6; do
+        gw_rules=$(ip $gw_proto rule show 2>/dev/null)
+        wg_gateway_rule "$fb_pref" table main suppress_prefixlength 1 &&
+            wg_gateway_rule $((fb_pref + 1)) not fwmark "$WG_FWMARK" table "$fb_table" &&
+            wg_gateway_rule $((fb_pref + 2)) not fwmark "$WG_FWMARK" unreachable || return 1
+    done
+}
+
+wg_gateway_rules_down() {
+    for gw_proto in -4 -6; do
+        for gw_pref in $((fb_pref + 2)) $((fb_pref + 1)) "$fb_pref"; do
+            $DOAS_CMD ip $gw_proto rule del pref "$gw_pref" 2>/dev/null
+        done
+    done
+    return 0
+}
+
+# Excluded programs get a mark that leads into the own server's tunnel, direct ones the mark that
+# leads to the bare line; the LAN and the mesh stay reachable for both. Programs in the third
+# cgroup may leave only through the gateway and carry DSCP 3 there, which tells it to send them
+# through Mullvad or not at all.
+wg_gateway_nft_up() {
+    wg_cgroup_setup || return 1
+    $DOAS_CMD nft -f - << INNER_EOF
+table inet $NFT_TABLE
+delete table inet $NFT_TABLE
+table inet $NFT_TABLE {
+    chain mark_exclude {
+        type route hook output priority filter - 1; policy accept;
+        ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } accept
+        ip6 daddr { ::1, fc00::/7, fe80::/10, ff00::/8 } accept
+        socket cgroupv2 level 1 "${CGROUP_NAME}" meta mark set ${EXCLUDE_FWMARK}
+        socket cgroupv2 level 1 "${DIRECT_CGROUP_NAME}" ct mark set 0x00000f43 meta mark set ${WG_FWMARK}
+    }
+    chain nat_postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        oifname "$fb_iface" masquerade
+        ct mark 0x00000f43 masquerade
+    }
+}
+table inet $ONLY_NFT_TABLE
+delete table inet $ONLY_NFT_TABLE
+table inet $ONLY_NFT_TABLE {
+    chain output {
+        type filter hook output priority filter; policy accept;
+        socket cgroupv2 level 1 "${ONLY_CGROUP_NAME}" ct mark set 0x00000f42 goto only
+        ct mark 0x00000f42 goto only
+    }
+    # The mark also finds packets the kernel sends for a connection without its socket.
+    chain only {
+        oifname "lo" accept
+        oifname "$gw_iface" ip dscp set 3 accept
+        oifname "$gw_iface" ip6 dscp set 3 accept
+        drop
+    }
+}
+INNER_EOF
+}
+
+# A program never starts in one of the cgroups without the rules that belong to it.
+wg_gateway_nft_ready() {
+    $DOAS_CMD nft list table inet $ONLY_NFT_TABLE >/dev/null 2>&1 || wg_gateway_nft_up
+}
+
+# Whether internet traffic goes to the gateway now.
+wg_gateway_used() {
+    ip -4 route get 9.9.9.9 2>/dev/null | grep -q " dev $gw_iface "
+}
+
+# Without an address Tailscale keeps only the routes to its own devices, and the routing rules
+# above send everything else to the own server.
+wg_gateway_select() {
+    if [ -n "$1" ]; then
+        $DOAS_CMD timeout 10 tailscale set --exit-node="$1" --exit-node-allow-lan-access=true
+    else
+        $DOAS_CMD timeout 10 tailscale set --exit-node=
+    fi
+}
+
+wg_gateway_dns() {
+    wg_dns_firewall_up "$@" && $DOAS_CMD "$DNS_HELPER" global "$@"
+}
+
+wg_gateway_state() {
+    cut -d' ' -f1 "$STATE_FILE" 2>/dev/null
+}
+
+# Like wg_check, for a machine with a gateway. The gateway has its own check for Mullvad.
+wg_gateway_check() {
+    gw_state=$(wg_gateway_state)
+    # Disconnected by hand: nothing comes back on its own before the next start.
+    [ "$gw_state" != "off" ] || return 0
+    if ! wg_gateway_rules_up; then
+        wg_state_change error - "Could not add the routing rules"
+        return 1
+    fi
+    if wg_ping "$gw_iface" "$gw_addr"; then
+        if ! wg_gateway_used && ! wg_gateway_select "$gw_addr"; then
+            wg_state_change error - "Could not select $gw_addr as the way out"
+            return 1
+        fi
+        [ "$gw_state" = "gateway" ] || wg_gateway_dns "$gw_addr"
+        wg_state_change gateway "$gw_addr" "Gateway $gw_addr answers; traffic leaves through it"
+    elif PING_WAIT=3 && wg_ping "$fb_iface" "$fb_addr"; then
+        if wg_gateway_used && ! wg_gateway_select ""; then
+            wg_state_change error - "Gateway $gw_addr does not answer, but its route stays"
+            return 1
+        fi
+        [ "$gw_state" = "vps" ] || wg_gateway_dns $FALLBACK_DNS
+        wg_state_change vps - "Gateway $gw_addr does not answer; traffic leaves through $fb_iface"
+    else
+        wg_state_change line - "Neither $gw_addr nor $fb_iface answers; line down, nothing changed"
+    fi
+}
+
+wg_gateway_connect() {
+    wg_networkd_keep_rules
+    # The rules come first: from here on nothing leaves over the bare line.
+    if ! wg_gateway_rules_up || ! wg_gateway_nft_up; then
+        wg_state_change error - "Connect failed: routing or nft rules"
+        return 1
+    fi
+    $DOAS_CMD rm -f "$STATE_FILE"
+    wg_gateway_check
+}
+
+# The last resort, for example for a hotel's login page: traffic leaves without any tunnel until
+# the next connect or start.
+wg_gateway_disconnect() {
+    wg_gateway_select ""
+    wg_gateway_rules_down
+    wg_dns_firewall_down
+    $DOAS_CMD "$DNS_HELPER" global $FALLBACK_DNS
+    wg_state_change off - "Disconnected by hand; traffic leaves without a tunnel"
+}
+
+# Runs connect or disconnect as root, where it takes the lock, and reports to the user.
+wg_gateway_run() {
+    if [ -n "$DOAS_CMD" ]; then
+        $DOAS_CMD "$0" "$1"
+    else
+        wg_lock || return 1
+        "wg_gateway_$1"
+    fi
+    gw_status=$?
+    ns "Way out: $(wg_gateway_text)"
+    return "$gw_status"
+}
+
+wg_gateway_info() {
+    echo "Host: $(uname -n)"
+    echo "Exit: $(wg_gateway_text)"
+    if [ -r "$STATE_FILE" ]; then
+        read -r info_mode info_relay info_since < "$STATE_FILE"
+        echo "Since: $(date -d "@$info_since" '+%Y-%m-%d %H:%M' 2>/dev/null)"
+    fi
+}
+
+wg_gateway_text() {
+    case "$(wg_gateway_state)" in
+        gateway) echo "gateway $gw_addr" ;;
+        vps) echo "$fb_iface (gateway down)" ;;
+        line) echo "none (line down)" ;;
+        off) echo "bare line (disconnected)" ;;
+        *) echo "unknown, see $CHECK_LOG" ;;
+    esac
+}
+
 # Days until the cached paid-until date; negative once it has passed.
 wg_expiry_days() {
     expiry_date=$(cat "$EXPIRY_FILE" 2>/dev/null) || return 1
@@ -921,7 +1152,7 @@ wg_remote() {
     for remote_arg in "$@"; do
         remote_cmd="$remote_cmd '$(printf '%s' "$remote_arg" | sed "s/'/'\\\\''/g")'"
     done
-    $SSH_COMMAND -o BatchMode=yes "$REMOTE_TARGET" "$remote_cmd"
+    $SSH_COMMAND -o BatchMode=yes -o ConnectTimeout=5 "$REMOTE_TARGET" "$remote_cmd"
 }
 
 wg_remote_run() {
@@ -955,9 +1186,8 @@ wg_remote_connect_menu() {
     wg_remote_run connect "${hostname%  (connected)}"
 }
 
-# The menu for a shared exit on another machine, such as a home server, through SSH. Disconnect
-# and the LAN switch are left out: there they would cut or change every user's traffic.
-wg_remote_menu() {
+# Asks the machine in REMOTE_FILE for its state and builds the menu's prompt from it.
+wg_remote_read() {
     REMOTE_TARGET=$(sed 's/#.*//' "$REMOTE_FILE" | awk 'NF { print $1; exit }')
     [ -z "$REMOTE_TARGET" ] && { ns "No SSH destination in $REMOTE_FILE"; return 1; }
     if ! remote_info=$(wg_remote info 2>/dev/null); then
@@ -974,17 +1204,63 @@ wg_remote_menu() {
     elif [ -n "$remote_days" ] && [ "$remote_days" -le 7 ]; then
         prompt="${prompt} - ${remote_days} days left"
     fi
+}
 
-    choice=$(printf '%s\n' "Connect" "Reconnect" "Update Relays" "Status" | menu "$prompt")
-    case "$choice" in
+wg_remote_choice() {
+    case "$1" in
         "Connect") wg_remote_connect_menu ;;
         "Reconnect") wg_remote_run reconnect ;;
         "Update Relays") wg_remote_run update ;;
-        "Status") ns "$remote_info"; wg_remote_menu ;;
+        "Status") ns "$remote_info"; wg_menu ;;
+    esac
+}
+
+# The menu for a shared exit on another machine, such as a home server, through SSH. Disconnect
+# and the LAN switch are left out: there they would cut or change every user's traffic.
+wg_remote_menu() {
+    wg_remote_read || return 1
+    choice=$(printf '%s\n' "Connect" "Reconnect" "Update Relays" "Status" | menu "$prompt")
+    wg_remote_choice "$choice"
+}
+
+# With a gateway its menu comes first, while it answers, and this machine's switches follow.
+wg_gateway_menu() {
+    gw_state=$(wg_gateway_state)
+    items=""
+    prompt="VPN: $(wg_gateway_text)"
+    if [ "$gw_state" = "gateway" ] && [ -r "$REMOTE_FILE" ] && wg_remote_read; then
+        items="Connect
+Reconnect
+Update Relays
+Status
+"
+    fi
+    if [ "$gw_state" = "off" ]; then
+        items="${items}This machine: Connect"
+    else
+        items="${items}This machine: Disconnect"
+    fi
+    if wg_lan_is_allowed; then
+        items="${items}
+LAN: Block"
+    else
+        items="${items}
+LAN: Allow"
+    fi
+    choice=$(printf '%s\n' "$items" | menu "$prompt")
+    case "$choice" in
+        "This machine: Connect") wg_gateway_run connect ;;
+        "This machine: Disconnect") wg_gateway_run disconnect ;;
+        "LAN: Allow"|"LAN: Block") wg_lan_toggle; wg_menu ;;
+        *) wg_remote_choice "$choice" ;;
     esac
 }
 
 wg_menu() {
+    if wg_gateway_mode; then
+        wg_gateway_menu
+        return
+    fi
     if [ -r "$REMOTE_FILE" ]; then
         wg_remote_menu
         return
@@ -1040,10 +1316,17 @@ wg_ipv6_kill_setup() {
     $DOAS_CMD nft list chain ip6 ipv6-kill output >/dev/null 2>&1 || \
         $DOAS_CMD nft add chain ip6 ipv6-kill output '{ type filter hook output priority filter; policy drop; }' || return 1
 
-    $DOAS_CMD nft -f - << "INNER_EOF" || return 1
+    # With a gateway the tunnels' own packets, WireGuard's and tailscaled's, may use IPv6 too.
+    kill_extra=""
+    [ -z "$gw_iface" ] || kill_extra="add element ip6 ipv6-kill allowed_ifaces { \"$gw_iface\", \"$fb_iface\" }
+add rule ip6 ipv6-kill output meta mark $WG_FWMARK accept
+add rule ip6 ipv6-kill output meta mark & 0x00ff0000 == 0x00080000 accept
+add rule ip6 ipv6-kill output icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept"
+    $DOAS_CMD nft -f - << INNER_EOF || return 1
 flush chain ip6 ipv6-kill output
 add rule ip6 ipv6-kill output oifname @allowed_ifaces accept
 add rule ip6 ipv6-kill output oifname "lo" accept
+$kill_extra
 INNER_EOF
     wg_ipv6_allow_extra
 }
@@ -1060,16 +1343,49 @@ wg_cgroup_setup() {
     if [ ! -d "$CGROUP_PATH" ]; then
         $DOAS_CMD mkdir -p "$CGROUP_PATH" || return 1
     fi
+    if [ -n "$gw_iface" ]; then
+        $DOAS_CMD mkdir -p "$ONLY_CGROUP_PATH" "$DIRECT_CGROUP_PATH" || return 1
+    fi
+}
+
+# Replaces this script with a command that runs in the cgroup $1.
+wg_exec_in() {
+    exec_cgroup=$1
+    shift
+    echo $$ | $DOAS_CMD tee "${exec_cgroup}/cgroup.procs" >/dev/null || return 1
+    exec "$@"
 }
 
 wg_exclude() {
     [ $# -eq 0 ] && { echo "Usage: wireguard.sh exclude <command> [args...]"; return 1; }
 
-    wg_cgroup_setup || return 1
+    if wg_gateway_mode; then
+        wg_gateway_nft_ready || return 1
+    else
+        wg_cgroup_setup || return 1
+    fi
 
-    echo $$ | $DOAS_CMD tee "${CGROUP_PATH}/cgroup.procs" >/dev/null || return 1
+    wg_exec_in "$CGROUP_PATH" "$@"
+}
 
-    exec "$@"
+# For programs that may use the bare line, outside every tunnel. Without a gateway excluded
+# programs do that already.
+wg_direct() {
+    [ $# -eq 0 ] && { echo "Usage: wireguard.sh direct <command> [args...]"; return 1; }
+
+    wg_gateway_mode || { wg_exclude "$@"; return; }
+    wg_gateway_nft_ready || return 1
+    wg_exec_in "$DIRECT_CGROUP_PATH" "$@"
+}
+
+# For programs that must never show another address than Mullvad's, such as a torrent client. A
+# local tunnel already carries everything, so without a gateway the program just starts.
+wg_mullvad_only() {
+    [ $# -eq 0 ] && { echo "Usage: wireguard.sh mullvad-only <command> [args...]"; return 1; }
+
+    wg_gateway_mode || exec "$@"
+    wg_gateway_nft_ready || return 1
+    wg_exec_in "$ONLY_CGROUP_PATH" "$@"
 }
 
 wg_setup() {
@@ -1083,12 +1399,36 @@ wg_setup() {
     echo "  wireguard.sh status             - Show connection info"
     echo "  wireguard.sh update             - Update relays list from API"
     echo "  wireguard.sh exclude <cmd>      - Run outside VPN via cgroups"
+    echo "  wireguard.sh direct <cmd>       - Run over the bare line, also behind a gateway"
+    echo "  wireguard.sh mullvad-only <cmd> - Run a program that may leave only through Mullvad"
     echo "  wireguard.sh lan-allow          - Allow local subnet access"
     echo "  wireguard.sh lan-block          - Block local subnet access"
     echo "  wireguard.sh lan-toggle         - Toggle local subnet access"
     echo "  wireguard.sh check              - Test the tunnel; switch relays or fall back"
     echo "  wireguard.sh info               - Show exit, check state and paid-until date"
 }
+
+# With a gateway the tunnel commands mean the way to it.
+case "${1}" in
+    status|-s|connect|disconnect|reconnect|autoconnect|check|info|gateway-rules)
+        if wg_gateway_mode; then
+            PING_WAIT=$GATEWAY_WAIT
+            case "${1}" in
+                status|-s) wg_gateway_info; ns "$(wg_gateway_info)" ;;
+                connect)
+                    [ -z "${2}" ] || { echo "Relays are chosen on the gateway, $gw_addr" >&2; exit 1; }
+                    wg_gateway_run connect ;;
+                reconnect) wg_gateway_run connect ;;
+                # At boot the network and tailscaled may still need a moment.
+                autoconnect) PING_WAIT=$NETWORK_TIMEOUT; wg_gateway_run connect ;;
+                disconnect) wg_gateway_run disconnect ;;
+                check) wg_lock -n || exit 0; wg_gateway_check ;;
+                info) wg_gateway_info ;;
+                gateway-rules) wg_gateway_rules_up ;;
+            esac
+            exit
+        fi ;;
+esac
 
 case "${1}" in
     status|-s) wg_status ;;
@@ -1104,6 +1444,9 @@ case "${1}" in
     account-set) wg_account_set ;;
     menu) wg_menu ;;
     exclude) shift; wg_exclude "$@" ;;
+    direct) shift; wg_direct "$@" ;;
+    mullvad-only) shift; wg_mullvad_only "$@" ;;
+    gateway-rules) ;;
     update) wg_update ;;
     lan-allow) wg_lan_allow ;;
     lan-block) wg_lan_block ;;
@@ -1119,6 +1462,8 @@ case "${1}" in
         echo "  wireguard.sh status             - Show connection info"
         echo "  wireguard.sh update             - Update relays list from API"
         echo "  wireguard.sh exclude <cmd>      - Run outside VPN via cgroups"
+        echo "  wireguard.sh direct <cmd>       - Run over the bare line, also behind a gateway"
+        echo "  wireguard.sh mullvad-only <cmd> - Run a program that may leave only through Mullvad"
         echo "  wireguard.sh lan-allow          - Allow local subnet access"
         echo "  wireguard.sh lan-block          - Block local subnet access"
         echo "  wireguard.sh lan-toggle         - Toggle local subnet access"
@@ -1129,6 +1474,7 @@ case "${1}" in
         echo "  wireguard.sh servers <location> - List the relays of one location"
         echo "  wireguard.sh account            - Fetch the paid-until date from Mullvad"
         echo "  wireguard.sh account-set        - Save the account number, read from stdin"
+        echo "  wireguard.sh gateway-rules      - Add a gateway's routing rules, before the network starts"
         ;;
     *) wg_menu ;;
 esac

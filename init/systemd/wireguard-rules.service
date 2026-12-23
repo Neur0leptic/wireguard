@@ -1,0 +1,15 @@
+[Unit]
+Description=Keep traffic off the bare line, before the network starts
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/wireguard.sh gateway-rules
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+# No ExecStop: stopping this service must not send traffic over the bare line.
+[Unit]
+Description=Leave through the gateway
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/wireguard.sh autoconnect
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

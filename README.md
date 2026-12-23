@@ -44,6 +44,8 @@ wireguard.sh connect se-got-wg-001
 wireguard.sh disconnect
 wireguard.sh reconnect
 wireguard.sh exclude command args
+wireguard.sh direct command args
+wireguard.sh mullvad-only command args
 ```
 
 `init/systemd` and `init/openrc` contain service definitions. Install
@@ -120,6 +122,55 @@ exit, the check's state, the last handshake, the paid-until date and the age of
 the relay list. Root runs of `check`, `connect`, `disconnect`, `reconnect` and
 `autoconnect` share the lock `/run/wireguard.lock`; a check that finds it taken
 skips its minute.
+
+## Gateway on another machine
+
+A laptop whose way out is a home server needs no Mullvad tunnel of its own.
+`/etc/wireguard/gateway` names the interface that leads to that server and its
+address there. Tailscale then carries all traffic to it (exit node), and the
+server also answers DNS:
+
+```
+tailscale0 100.80.0.2
+```
+
+`/etc/wireguard/fallback` has to exist as well, in the form shown above: its own
+server takes over while the gateway does not answer, and excluded programs always
+use it. The tunnel to it, with `Table = off` and `FwMark = 51820`, needs a routing
+table and two rules, each for `ip -4` and `ip -6`:
+
+```
+PostUp = ip -4 route replace default dev %i table 200
+PostUp = ip -4 rule add fwmark 51820 lookup main priority 1000
+PostUp = ip -4 rule add fwmark 51821 lookup 200 priority 1001
+```
+
+Three routing rules keep everything else off the bare line, also while tailscaled
+or the check is not running. They come after Tailscale's (5210–5270) and start at
+the priority from `fallback`:
+
+| Priority | Rule |
+|---|---|
+| 31000 | the main table without its default route, so the LAN stays reachable |
+| 31001 | everything but the tunnels' own packets goes to the own server |
+| 31002 | without that tunnel: "unreachable" |
+
+- `check`, every 15 seconds, pings the gateway. Without an answer for 10 seconds it
+  clears the exit node, so the rules above lead to the own server, and sets DNS to
+  Quad9. When the gateway answers again, it goes back. If neither answers, nothing
+  changes.
+- `direct` runs a program over the bare line, outside every tunnel. Without a gateway
+  `exclude` does the same.
+- `mullvad-only` runs a program that may leave only through the gateway. Its
+  packets carry DSCP 3, which tells the gateway to send them through Mullvad or to
+  drop them. While the gateway is down they go nowhere.
+- `disconnect` is the last resort, for example for a hotel's login page: traffic
+  leaves over the bare line until `connect` or the next start.
+- The menu shows the gateway's entries (below) and this machine's own switches.
+
+With systemd, enable `wireguard-rules.service` (the rules, before the network
+starts), `wireguard-gateway.service` in place of `wireguard-autoconnect.service`,
+and `wireguard-check.timer`.
 
 ## Paid-until date
 
