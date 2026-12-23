@@ -896,6 +896,7 @@ delete table inet $NFT_TABLE
 table inet $NFT_TABLE {
     chain mark_exclude {
         type route hook output priority filter - 1; policy accept;
+        meta mark ${WG_FWMARK} accept comment "A tunnel's own packets still belong to the program; marked anew they would circle"
         ip daddr { 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } accept
         ip6 daddr { ::1, fc00::/7, fe80::/10, ff00::/8 } accept
         socket cgroupv2 level 1 "${CGROUP_NAME}" meta mark set ${EXCLUDE_FWMARK}

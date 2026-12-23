@@ -1003,6 +1003,9 @@ MOCK_NFT_MISSING=1 gateway mullvad-only sh -c 'echo "$$" > "$1"' sh "$tmp/pid"
 test "$(cat "$tmp/cgroup-only/cgroup.procs")" = "$(cat "$tmp/pid")"
 grep -Fq 'socket cgroupv2 level 1 "mullvad-only" ct mark set 0x00000f42' "$tmp/nft.log"
 grep -Fq 'oifname "tailscale0" ip dscp set 3 accept' "$tmp/nft.log"
+# A tunnel's own packets are left alone before the cgroup is looked at, or they circle in it.
+awk '/meta mark 51820 accept/ { own = NR } /cgroupv2 level 1 "wireguard-exclude"/ { cgroup = NR }
+    END { exit !(own && cgroup && own < cgroup) }' "$tmp/nft.log"
 gateway exclude sh -c 'echo "$$" > "$1"' sh "$tmp/pid"
 test "$(cat "$tmp/cgroup/cgroup.procs")" = "$(cat "$tmp/pid")"
 if grep -Fxq -- '-f -' "$tmp/nft.log"; then
