@@ -155,10 +155,10 @@ the priority from `fallback`:
 | 31001 | everything but the tunnels' own packets goes to the own server |
 | 31002 | without that tunnel: "unreachable" |
 
-- `check`, every 15 seconds, pings the gateway. Without an answer for 10 seconds it
-  clears the exit node, so the rules above lead to the own server, and sets DNS to
-  Quad9. When the gateway answers again, it goes back. If neither answers, nothing
-  changes.
+- `check` pings the gateway, every 15 seconds with the systemd timer or every minute
+  from cron. Without an answer for 10 seconds it clears the exit node, so the rules
+  above lead to the own server, and sets DNS to Quad9. When the gateway answers
+  again, it goes back. If neither answers, nothing changes.
 - `direct` runs a program over the bare line, outside every tunnel. Without a gateway
   `exclude` does the same.
 - `mullvad-only` runs a program that may leave only through the gateway. Its
@@ -171,6 +171,9 @@ the priority from `fallback`:
 With systemd, enable `wireguard-rules.service` (the rules, before the network
 starts), `wireguard-gateway.service` in place of `wireguard-autoconnect.service`,
 and `wireguard-check.timer`.
+
+With OpenRC, add `wireguard-rules` to the boot runlevel and `wireguard-gateway` to the
+default one in place of `wireguard-autoconnect`, and run `check` from cron.
 
 ## Paid-until date
 

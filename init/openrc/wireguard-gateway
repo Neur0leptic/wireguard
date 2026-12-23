@@ -1,0 +1,17 @@
+#!/sbin/openrc-run
+# Stopping this service changes nothing: it must not send traffic over the bare line.
+
+description="Leave through the gateway"
+wireguard_command="${wireguard_command:-/usr/local/bin/wireguard.sh}"
+
+depend() {
+    need net
+    use cgroups
+    after firewall tailscale
+}
+
+start() {
+    ebegin "Leaving through the gateway"
+    "$wireguard_command" autoconnect
+    eend $?
+}

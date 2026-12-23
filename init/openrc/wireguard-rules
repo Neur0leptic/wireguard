@@ -1,0 +1,16 @@
+#!/sbin/openrc-run
+# For the boot runlevel. Stopping this service leaves the rules in place.
+
+description="Keep traffic off the bare line, before the network starts"
+wireguard_command="${wireguard_command:-/usr/local/bin/wireguard.sh}"
+
+depend() {
+    after localmount sysctl
+    before net
+}
+
+start() {
+    ebegin "Keeping traffic off the bare line"
+    "$wireguard_command" gateway-rules
+    eend $?
+}

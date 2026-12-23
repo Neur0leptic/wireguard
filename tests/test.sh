@@ -404,7 +404,11 @@ run_wireguard() {
 
 dash -n "$script"
 dash -n "$dns_helper"
-dash -n "$repo_dir/init/openrc/wireguard-autoconnect"
+for service in "$repo_dir"/init/openrc/*; do
+    dash -n "$service"
+done
+# Stopping it must not run "disconnect", which opens the bare line.
+! grep -q 'disconnect\|^stop' "$repo_dir/init/openrc/wireguard-gateway"
 
 run_wireguard autoconnect
 
