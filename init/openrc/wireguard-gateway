@@ -12,6 +12,7 @@ depend() {
 
 start() {
     ebegin "Leaving through the gateway"
-    "$wireguard_command" autoconnect
-    eend $?
+    # In the background, so the login does not wait until Tailscale is connected.
+    "$wireguard_command" autoconnect </dev/null >/dev/null 2>&1 &
+    eend 0
 }

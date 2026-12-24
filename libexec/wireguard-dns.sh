@@ -1,8 +1,10 @@
 #!/bin/sh
 # Dynamic DNS switching for WireGuard.
 
-QUAD9_V4="${WIREGUARD_FALLBACK_DNS:-9.9.9.9 149.112.112.112}"
-MULLVAD_DNS="${WIREGUARD_DNS:-100.64.0.23}"
+# A DNS server on this machine, such as Pi-hole, asked before the servers below: "127.0.0.1".
+OWN_DNS=$(cat "${WIREGUARD_OWN_DNS_FILE:-/etc/wireguard/dns}" 2>/dev/null)
+QUAD9_V4="${OWN_DNS:+$OWN_DNS }${WIREGUARD_FALLBACK_DNS:-9.9.9.9 149.112.112.112}"
+MULLVAD_DNS="${OWN_DNS:+$OWN_DNS }${WIREGUARD_DNS:-100.64.0.23}"
 RESOLV_CONF="${WIREGUARD_RESOLV_CONF:-/etc/resolv.conf}"
 RESOLVED_DROPIN="${WIREGUARD_RESOLVED_DROPIN:-/etc/systemd/resolved.conf.d/wireguard.conf}"
 
@@ -80,8 +82,8 @@ case "${1}" in
         IFACE="${2}"
         [ -z "$IFACE" ] && { echo "Usage: $0 up <interface>"; exit 1; }
         drop_dns_global
-        set_dns "$IFACE" "$MULLVAD_DNS"
-        set_dns_direct_if_regular "$MULLVAD_DNS"
+        set_dns "$IFACE" $MULLVAD_DNS
+        set_dns_direct_if_regular $MULLVAD_DNS
         command -v resolvectl >/dev/null 2>&1 && \
             resolvectl default-route "$IFACE" yes 2>/dev/null && \
             resolvectl domain "$IFACE" "~." 2>/dev/null

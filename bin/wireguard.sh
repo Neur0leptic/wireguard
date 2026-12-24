@@ -721,6 +721,23 @@ INNER_EOF
     fi
 }
 
+# A tunnel sends to the address and port its last packet came from. Some home routers hand on
+# such a packet with another source port. The tunnel then sends to a port where nobody listens
+# and never comes back on its own, so the check sets the address from the interface's
+# configuration again. A name is left alone: looking it up could hold up the check.
+wg_endpoint_keep() {
+    [ -n "$1" ] || return 0
+    keep_conf="${CONFIG_DIR}/${1}.conf"
+    keep_peer=$($DOAS_CMD sed -n 's/^[[:space:]]*PublicKey[[:space:]]*=[[:space:]]*//p' "$keep_conf" 2>/dev/null | head -1)
+    keep_addr=$($DOAS_CMD sed -n 's/^[[:space:]]*Endpoint[[:space:]]*=[[:space:]]*//p' "$keep_conf" 2>/dev/null | head -1)
+    case "$keep_addr" in
+        ''|*[!][0-9A-Fa-f.:]*) return 0 ;;
+    esac
+    keep_now=$($DOAS_CMD wg show "$1" endpoints 2>/dev/null | awk '{ print $2; exit }')
+    [ -n "$keep_now" ] && [ "$keep_now" != "$keep_addr" ] || return 0
+    $DOAS_CMD wg set "$1" peer "$keep_peer" endpoint "$keep_addr"
+}
+
 wg_fallback_active() {
     ip -4 rule show 2>/dev/null | awk -v p="$((fb_pref + 1)):" '$1 == p { found = 1 } END { exit !found }'
 }
@@ -776,12 +793,14 @@ wg_check() {
         wg_state_change error - "Invalid $FALLBACK_FILE; nothing checked"
         return 1
     fi
+    wg_endpoint_keep "$fb_iface"
     if [ -n "$fb_iface" ] && wg_fallback_active; then
         wg_check_return
         return
     fi
 
     check_iface=$(active_iface)
+    wg_endpoint_keep "$check_iface"
     if [ -n "$check_iface" ] && wg_ping "$check_iface" $CHECK_TARGETS; then
         wg_state_change mullvad "$check_iface" "Mullvad $check_iface answers"
         return 0
@@ -960,6 +979,7 @@ wg_gateway_check() {
     gw_state=$(wg_gateway_state)
     # Disconnected by hand: nothing comes back on its own before the next start.
     [ "$gw_state" != "off" ] || return 0
+    wg_endpoint_keep "$fb_iface"
     if ! wg_gateway_rules_up; then
         wg_state_change error - "Could not add the routing rules"
         return 1
@@ -991,6 +1011,8 @@ wg_gateway_connect() {
         return 1
     fi
     $DOAS_CMD rm -f "$STATE_FILE"
+    # Right after a start Tailscale needs a few seconds until it can reach the gateway.
+    timeout 10 tailscale wait 2>/dev/null
     wg_gateway_check
 }
 

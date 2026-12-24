@@ -159,6 +159,9 @@ the priority from `fallback`:
   from cron. Without an answer for 10 seconds it clears the exit node, so the rules
   above lead to the own server, and sets DNS to Quad9. When the gateway answers
   again, it goes back. If neither answers, nothing changes.
+- `check` also keeps the own server's tunnel usable. Some home routers hand on its
+  packets with another source port; WireGuard then sends to that port, where nobody
+  listens. `check` sets the `Endpoint` from the configuration again.
 - `direct` runs a program over the bare line, outside every tunnel. Without a gateway
   `exclude` does the same.
 - `mullvad-only` runs a program that may leave only through the gateway. Its
@@ -174,6 +177,11 @@ and `wireguard-check.timer`.
 
 With OpenRC, add `wireguard-rules` to the boot runlevel and `wireguard-gateway` to the
 default one in place of `wireguard-autoconnect`, and run `check` from cron.
+
+On the server itself, `/etc/wireguard/dns` with the line `127.0.0.1` puts its own
+DNS server, such as Pi-hole, in front of Mullvad's and Quad9's. Phones need this:
+with the server as their exit node, Tailscale sends their questions to the first
+name server in the server's `/etc/resolv.conf`.
 
 ## Paid-until date
 

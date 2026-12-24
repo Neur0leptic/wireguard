@@ -93,6 +93,16 @@ if [ "${1:-}" = "show" ] && [ "${3:-}" = "latest-handshakes" ]; then
     fi
     exit 0
 fi
+# Where a tunnel sends to, in MOCK_WORLD/endpoint-INTERFACE.
+if [ -n "${MOCK_WORLD:-}" ] && [ "${3:-}" = "endpoints" ]; then
+    [ -e "$MOCK_WORLD/endpoint-$2" ] && printf 'server-key\t%s\n' "$(cat "$MOCK_WORLD/endpoint-$2")"
+    exit 0
+fi
+if [ -n "${MOCK_WORLD:-}" ] && [ "${1:-}" = "set" ] && [ "${5:-}" = "endpoint" ]; then
+    printf 'wg %s\n' "$*" >> "$MOCK_LOG"
+    printf '%s\n' "$6" > "$MOCK_WORLD/endpoint-$2"
+    exit 0
+fi
 [ "${3:-}" = "fwmark" ] && echo "${MOCK_WG_FWMARK:-off}"
 EOF
 
@@ -665,6 +675,30 @@ grep -Fq ' Mullvad de-fra-wg-001 answers' "$tmp/check.log"
 check_world
 test "$(wc -l < "$tmp/check.log")" -eq 1
 
+# A home router handed on packets with another source port, so both tunnels send to a port where
+# nobody listens: the check sets the configured address again, and only then.
+for tunnel in vps:203.0.113.5:51820 de-fra-wg-001:198.51.100.7:51820; do
+    printf '[Interface]\nPrivateKey = x\n\n[Peer]\nPublicKey = key-of-%s=\nEndpoint = %s\n' \
+        "${tunnel%%:*}" "${tunnel#*:}" > "$tmp/config/${tunnel%%:*}.conf"
+done
+echo 203.0.113.5:29241 > "$world/endpoint-vps"
+echo 198.51.100.7:3232 > "$world/endpoint-de-fra-wg-001"
+check_world
+cat > "$tmp/endpoint.expected" <<'EXPECTED'
+wg set vps peer key-of-vps= endpoint 203.0.113.5:51820
+wg set de-fra-wg-001 peer key-of-de-fra-wg-001= endpoint 198.51.100.7:51820
+EXPECTED
+cmp "$tmp/endpoint.expected" "$tmp/mock.log"
+check_world
+test ! -s "$tmp/mock.log"
+
+# A name is not looked up every minute.
+sed -i 's/^Endpoint = .*/Endpoint = vps.example.org:51820/' "$tmp/config/vps.conf"
+echo 203.0.113.5:29241 > "$world/endpoint-vps"
+check_world
+test ! -s "$tmp/mock.log"
+rm "$tmp/config/vps.conf" "$tmp/config/de-fra-wg-001.conf" "$world"/endpoint-*
+
 # A dead relay: other Frankfurt servers in order, own ones first; the first that answers the
 # handshake and carries traffic is kept, also for the next boot.
 : > "$world/data"
@@ -905,11 +939,13 @@ test "$(grep -c '^ip -[46] rule add ' "$tmp/mock.log")" -eq 6
 test "$(grep -c . "$tmp/mock.log")" -eq 7
 test ! -s "$tmp/nft.log"
 
-# At boot: the rules stay single, the gateway becomes the way out and answers DNS.
+# At boot: Tailscale gets time to connect, the rules stay single, the gateway becomes the way
+# out and answers DNS.
 gateway autoconnect
 cmp "$tmp/rules.gateway" "$world/rules4"
 test "$(cat "$world/exit")" = "100.80.0.2"
 cat > "$tmp/gateway.expected" <<'EXPECTED'
+tailscale wait
 tailscale set --exit-node=100.80.0.2 --exit-node-allow-lan-access=true
 dns global 100.80.0.2
 EXPECTED
@@ -926,6 +962,17 @@ lines=$(wc -l < "$tmp/check.log")
 gateway check
 test ! -s "$tmp/mock.log"
 test "$(wc -l < "$tmp/check.log")" -eq "$lines"
+
+# The own server's tunnel stays ready behind the gateway: a source port that the router changed
+# is put right while the gateway still answers.
+printf '[Peer]\nPublicKey = key-of-vps=\nEndpoint = [2001:db8::5]:51820\n' > "$tmp/config/vps.conf"
+echo '[2001:db8::5]:29241' > "$world/endpoint-vps"
+gateway check
+echo 'wg set vps peer key-of-vps= endpoint [2001:db8::5]:51820' | cmp - "$tmp/mock.log"
+gateway check
+test ! -s "$tmp/mock.log"
+test "$(wc -l < "$tmp/check.log")" -eq "$lines"
+rm "$tmp/config/vps.conf" "$world/endpoint-vps"
 
 # The gateway stops answering: without an exit node the rules lead to the own server.
 rm "$world/gateway"
